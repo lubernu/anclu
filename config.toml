@@ -1,0 +1,38 @@
+# Tema oscuro alineado con el reporte general de Anclu (grafito + rojo).
+[theme]
+base = "dark"
+primaryColor = "#DC2626"
+backgroundColor = "#111827"
+secondaryBackgroundColor = "#1F2937"
+codeBackgroundColor = "#1F2937"
+textColor = "#F9FAFB"
+linkColor = "#FCA5A5"
+borderColor = "#374151"
+codeTextColor = "#E5E7EB"
+redColor = "#F87171"
+greenColor = "#34D399"
+yellowColor = "#FBBF24"
+orangeColor = "#FB923C"
+blueColor = "#60A5FA"
+violetColor = "#A78BFA"
+grayColor = "#94A3B8"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "10px"
+buttonRadius = "10px"
+baseFontSize = 15
+paddingTop = "1.5rem"
+paddingBottom = "2.5rem"
+dataframeBorderColor = "#374151"
+dataframeHeaderBackgroundColor = "#1F2937"
+dataframeHeaderTextColor = "#F9FAFB"
+
+[theme.sidebar]
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#1F2937"
+codeBackgroundColor = "#1F2937"
+textColor = "#F9FAFB"
+borderColor = "#374151"
+primaryColor = "#DC2626"
+linkColor = "#FCA5A5"
+codeTextColor = "#E5E7EB"

@@ -1,288 +1,530 @@
-import streamlit as st
+"""Dashboard Streamlit de activación y facturación de prepago Anclu."""
+
+from __future__ import annotations
+
+import html
+import os
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
+
 import pandas as pd
-import numpy as np
-import plotly.express as px
+import streamlit as st
 
-# 1. Configuración de página
-st.set_page_config(page_title="Dashboard Ventas Anclu", layout="wide")
-def check_password():
-    """Retorna True si el usuario ingresó la contraseña correcta."""
-    if "password_correct" not in st.session_state:
-        st.session_state["password_correct"] = False
+from facturado_logic import (
+    HOJA_DATOS,
+    KPIS,
+    DefinicionKpi,
+    ErrorFormatoDatos,
+    contar_kpis,
+    filtrar_por_kpi,
+    leer_hoja,
+    preparar_datos,
+)
 
-    if st.session_state["password_correct"]:
-        return True
+NOMBRE_ARCHIVO = "facturado_kit.xlsx"
+RUTA_POR_DEFECTO = Path(
+    r"C:\Users\lubernu\OneDrive\Anclu\Datos\NuevaApp\facturado_kit.xlsx"
+)
+ICONOS_KPI = {
+    "sin_primera_llamada": "block",
+    "primer_llamada_sin_facturar": "call",
+    "facturado_sin_primera_llamada": "warning",
+}
 
-    # Mostrar formulario de login
-    st.title("🔐 Acceso Restringido")
-    # Intentamos obtener la clave de secrets, si no existe (local), usamos una por defecto
-    password_master = st.secrets.get("password", "LEFCOM2026")
-    
-    password_input = st.text_input("Introduce la contraseña corporativa", type="password")
-    
-    if st.button("Ingresar"):
-        if password_input == password_master:
-            st.session_state["password_correct"] = True
-            st.rerun()
-        else:
-            st.error("🚫 Contraseña incorrecta")
-    return False
-
-# Si no está autenticado, detiene la ejecución aquí
-if not check_password():
-    st.stop()
-    
-@st.cache_data
-def load_data():
-    # Carga con parámetros de seguridad para evitar errores de tipo de dato
-    df = pd.read_csv("ventas_anclu.csv", low_memory=False)
-    
-    # Limpieza estricta de fechas
-    df['fec_registro'] = pd.to_datetime(df['fec_registro'], errors='coerce')
-    df = df.dropna(subset=['fec_registro'])
-    
-    # Columnas de tiempo
-    df['Año'] = df['fec_registro'].dt.year
-    df['Mes_Num'] = df['fec_registro'].dt.month
-    meses_dict = {1:"Enero", 2:"Febrero", 3:"Marzo", 4:"Abril", 5:"Mayo", 6:"Junio",
-                  7:"Julio", 8:"Agosto", 9:"Septiembre", 10:"Octubre", 11:"Noviembre", 12:"Diciembre"}
-    df['Mes'] = df['Mes_Num'].map(meses_dict)
-    
-    # Limpieza de textos para evitar duplicados por espacios o mayúsculas
-    df['Marca'] = df['Marca'].fillna('SIN MARCA').astype(str).str.upper().str.strip()
-    df['TipoProducto'] = df['TipoProducto'].fillna('OTROS').astype(str).str.strip()
-    
-    # Clasificación lógica
-    condicion = df['TipoProducto'].isin(['Kit Contado', 'Reposición', 'Kit Cuotas'])
-    df['Producto'] = np.where(condicion, 'Equipos', 'Postpagos')
-    
-    return df
-
-# Cargar datos
-df = load_data()
-
-# --- FILTROS (Sidebar) ---
-st.sidebar.title("🎛️ Filtros")
-with st.sidebar:
-    list_anios = sorted(df['Año'].unique(), reverse=True)
-    selected_year = st.selectbox("Selecciona Año", options=list_anios)
-    
-    df_y = df[df['Año'] == selected_year]
-    list_meses = df_y.sort_values('Mes_Num')['Mes'].unique()
-    selected_month = st.selectbox("Selecciona Mes", options=list_meses)
-    
-# --- FILTRADO FINAL ---
-df_selection = df[
-    (df['Año'] == selected_year) & 
-    (df['Mes'] == selected_month)     
-].copy()
-
-# --- MES ANTERIOR ---
-current_month_num = df_selection['Mes_Num'].iloc[0] if len(df_selection) > 0 else 1
-
-prev_month_num = current_month_num - 1
-prev_year = selected_year
-if prev_month_num == 0:
-    prev_month_num = 12
-    prev_year = selected_year - 1
-
-df_prev = df[
-    (df['Año'] == prev_year) & 
-    (df['Mes_Num'] == prev_month_num)
-].copy()
-
-meses_dict = {1:"Enero", 2:"Febrero", 3:"Marzo", 4:"Abril", 5:"Mayo", 6:"Junio",
-              7:"Julio", 8:"Agosto", 9:"Septiembre", 10:"Octubre", 11:"Noviembre", 12:"Diciembre"}
-prev_month_name = meses_dict[prev_month_num]
-
-def delta_html(current, previous):
-    """Retorna HTML con flecha y porcentaje de cambio vs mes anterior."""
-    if previous == 0:
-        return '<div class="delta neutral">— Sin datos previos</div>'
-    diff = current - previous
-    pct  = (diff / previous) * 100
-    if diff > 0:
-        arrow, color, sign = "▲", "#00CC96", "+"
-    elif diff < 0:
-        arrow, color, sign = "▼", "#EF553B", ""
-    else:
-        arrow, color, sign = "►", "#aaaaaa", ""
-    return f'<div class="delta" style="color:{color};">{arrow} {sign}{diff:,} ({sign}{pct:.1f}%) vs {prev_month_name}</div>'
-
-# --- PANEL DE CONTROL PRINCIPAL ---
-st.title(f"🚀 Dashboard de Ventas: {selected_month} {selected_year}")
-
-# --- KPI CARDS ---
-st.markdown("""
+KPI_CARD_CSS = """
 <style>
-.card-container {
+[class*="st-key-kpi_card_"] {
+    position: relative;
+}
+
+/* El botón nativo cubre toda la tarjeta para conservar foco y teclado. */
+[class*="st-key-kpi_btn_"] {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    margin: 0 !important;
+    z-index: 3;
+}
+
+[class*="st-key-kpi_btn_"] button {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 16px !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    color: transparent !important;
+    font-size: 0 !important;
+    cursor: pointer !important;
+}
+
+[class*="st-key-kpi_btn_"] button * {
+    color: transparent !important;
+    font-size: 0 !important;
+    line-height: 0 !important;
+}
+
+[class*="st-key-kpi_btn_"] button:hover {
+    background: transparent !important;
+    border-color: transparent !important;
+}
+
+[class*="st-key-kpi_btn_"] button:focus-visible {
+    outline: 3px solid #FCA5A5 !important;
+    outline-offset: 3px !important;
+}
+
+.kpi-card {
+    position: relative;
+    box-sizing: border-box;
     display: flex;
-    gap: 16px;
-    margin-bottom: 20px;
-}
-.card {
-    background: linear-gradient(135deg, #1e3a5f, #2d6a9f);
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    min-height: 190px;
+    padding: 1.35rem 1.2rem 1.35rem 1.55rem;
+    overflow: hidden;
+    border: 1px solid #334155;
+    border-left: 6px solid var(--kpi-accent);
     border-radius: 16px;
-    padding: 20px 24px;
-    flex: 1;
-    box-shadow: 0 4px 15px rgba(0,0,0,0.2);
-    border-left: 5px solid #00CC96;
-    color: white;
+    background:
+        radial-gradient(circle at 82% 8%, rgba(255, 255, 255, 0.05), transparent 34%),
+        linear-gradient(155deg, #202C3E 0%, #182231 100%);
+    box-shadow: 0 12px 30px rgba(2, 6, 23, 0.24);
+    text-align: center;
+    cursor: pointer;
+    transition:
+        transform 0.18s ease,
+        border-color 0.18s ease,
+        box-shadow 0.18s ease;
 }
-.card .label {
-    font-size: 13px;
-    color: #a8d0f0;
-    font-weight: 600;
-    letter-spacing: 1px;
-    text-transform: uppercase;
-    margin-bottom: 8px;
+
+[class*="st-key-kpi_card_"]:hover .kpi-card {
+    transform: translateY(-2px);
+    border-color: #475569;
+    box-shadow: 0 16px 38px rgba(2, 6, 23, 0.34);
 }
-.card .value {
-    font-size: 36px;
-    font-weight: 800;
-    color: #ffffff;
+
+[class*="st-key-kpi_card_"]:hover .kpi-card--active {
+    border-color: var(--kpi-accent);
+}
+
+.kpi-card--active {
+    border-color: var(--kpi-accent);
+    background:
+        radial-gradient(circle at 82% 8%, rgba(255, 255, 255, 0.07), transparent 34%),
+        linear-gradient(155deg, #233045 0%, #192435 100%);
+    box-shadow:
+        0 0 0 1px var(--kpi-accent),
+        0 16px 36px rgba(2, 6, 23, 0.34);
+}
+
+.kpi-card--sin-primera-llamada {
+    --kpi-accent: #F59E0B;
+    --kpi-icon: #F87171;
+    --kpi-icon-bg: rgba(248, 113, 113, 0.15);
+}
+
+.kpi-card--primer-llamada-sin-facturar {
+    --kpi-accent: #22C55E;
+    --kpi-icon: #E879F9;
+    --kpi-icon-bg: rgba(232, 121, 249, 0.14);
+}
+
+.kpi-card--facturado-sin-primera-llamada {
+    --kpi-accent: #EF4444;
+    --kpi-icon: #FBBF24;
+    --kpi-icon-bg: rgba(251, 191, 36, 0.14);
+}
+
+.kpi-card__icon-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    color: var(--kpi-icon);
+    background: var(--kpi-icon-bg);
+}
+
+.kpi-card__icon {
+    display: inline-block;
+    direction: ltr;
+    font-family: "Material Symbols Rounded";
+    font-size: 26px;
+    font-style: normal;
+    font-weight: 400;
     line-height: 1;
+    letter-spacing: normal;
+    text-transform: none;
+    white-space: nowrap;
+    word-wrap: normal;
+    font-feature-settings: "liga";
+    -webkit-font-feature-settings: "liga";
+    -webkit-font-smoothing: antialiased;
 }
-.card .icon {
-    font-size: 22px;
-    margin-bottom: 6px;
+
+.kpi-card__label {
+    max-width: 96%;
+    color: #AAB6C8;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.075em;
+    line-height: 1.35;
+    text-transform: uppercase;
+    text-wrap: balance;
 }
-/* Colores del borde izquierdo por tarjeta */
-.card.total  { border-left-color: #00CC96; }
-.card.post   { border-left-color: #636EFA; }
-.card.equip  { border-left-color: #EF553B; }
-.card.asesores { border-left-color: #FECB52; }
-.card .delta {
-    font-size: 14px;
-    margin-top: 8px;
-    font-weight: 600;
-    opacity: 0.95;
+
+.kpi-card__value {
+    color: #F9FAFB;
+    font-size: 2.35rem;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
 }
-.card .prev-val {
-    font-size: 13px;
-    color: #a8d0f0;
-    margin-top: 2px;
-    opacity: 0.8;
+
+.kpi-card__active {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    color: var(--kpi-accent);
+    font-family: "Material Symbols Rounded";
+    font-size: 19px;
+    font-weight: 400;
+    line-height: 1;
+    font-feature-settings: "liga";
+    -webkit-font-feature-settings: "liga";
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .kpi-card {
+        transition: none;
+    }
+
+    [class*="st-key-kpi_card_"]:hover .kpi-card {
+        transform: none;
+    }
 }
 </style>
-""", unsafe_allow_html=True)            
+"""
 
-total     = len(df_selection)
-postpagos = len(df_selection[df_selection['Producto'] == 'Postpagos'])
-equipos   = len(df_selection[df_selection['Producto'] == 'Equipos'])
-asesores  = df_selection['vendedor'].nunique()
+st.set_page_config(
+    page_title="Control de activación prepago Anclu",
+    page_icon=":material/sim_card:",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+st.session_state.setdefault("kpi_filtro", None)
 
-prev_total     = len(df_prev)
-prev_postpagos = len(df_prev[df_prev['Producto'] == 'Postpagos'])
-prev_equipos   = len(df_prev[df_prev['Producto'] == 'Equipos'])
-prev_asesores  = df_prev['vendedor'].nunique() if len(df_prev) > 0 else 0
 
-st.markdown(f"""
-<div class="card-container">
-    <div class="card total">
-        <div class="icon">🛒</div>
-        <div class="label">Ventas Totales</div>
-        <div class="value">{total:,}</div>
-        {delta_html(total, prev_total)}
-        <div class="prev-val">{prev_month_name}: {prev_total:,}</div>
-    </div>
-    <div class="card post">
-        <div class="icon">📱</div>
-        <div class="label">Postpagos</div>
-        <div class="value">{postpagos:,}</div>
-        {delta_html(postpagos, prev_postpagos)}
-        <div class="prev-val">{prev_month_name}: {prev_postpagos:,}</div>
-    </div>
-    <div class="card equip">
-        <div class="icon">📦</div>
-        <div class="label">Equipos</div>
-        <div class="value">{equipos:,}</div>
-        {delta_html(equipos, prev_equipos)}
-        <div class="prev-val">{prev_month_name}: {prev_equipos:,}</div>
-    </div>
-    <div class="card asesores">
-        <div class="icon">👥</div>
-        <div class="label">Asesores</div>
-        <div class="value">{asesores:,}</div>
-        {delta_html(asesores, prev_asesores)}
-        <div class="prev-val">{prev_month_name}: {prev_asesores:,}</div>
-    </div>
-</div>
-""", unsafe_allow_html=True)
+@st.cache_data(show_spinner="Cargando datos de facturación…")
+def _cargar_archivo(ruta: str, version_archivo: int) -> pd.DataFrame:
+    # version_archivo forma parte de la clave de caché para detectar cambios.
+    return leer_hoja(ruta)
 
-st.markdown("---")
 
-# --- GRÁFICOS: PARTICIPACIÓN Y TOP MARCAS ---
-c1, c2 = st.columns(2)
+@st.cache_data(show_spinner="Leyendo el archivo cargado…")
+def _cargar_subido(contenido: bytes) -> pd.DataFrame:
+    return leer_hoja(BytesIO(contenido))
 
-with c1:
-    st.subheader("📊 Participación")
-    # Agregación manual para asegurar que Plotly no cuente mal
-    df_p = df_selection.groupby('TipoProducto', as_index=False).size()
-    df_p.columns = ['Tipo', 'Unidades']
-    
-    fig_p = px.pie(df_p, values='Unidades', names='Tipo', hole=0.5,
-                   color_discrete_sequence=px.colors.qualitative.Pastel)
-    fig_p.update_traces(textinfo='value+percent', hovertemplate="<b>%{label}</b><br>Cant: %{value}")
-    st.plotly_chart(fig_p, use_container_width=True)
 
-with c2:
-    st.subheader("🏆 Top 10 Marcas")
-    # Filtro de marca y agregación manual
-    df_m = df_selection[df_selection['Marca'] != 'TRAIDO'].copy()
-    df_m_count = df_m.groupby('Marca', as_index=False).size()
-    df_m_count.columns = ['Marca', 'Ventas']
-    df_m_count = df_m_count.nlargest(10, 'Ventas').sort_values('Ventas', ascending=True)
-    df_m_count = df_m_count.head(10).sort_values('Ventas', ascending=True)
-    
-    fig_m = px.bar(df_m_count, x='Ventas', y='Marca', orientation='h', text='Ventas',
-                   color='Ventas', color_continuous_scale='Blues')
-    # Limpieza total del hover
-    fig_m.update_traces(hovertemplate="<b>Marca: %{y}</b><br>Ventas: %{x}<extra></extra>")
-    st.plotly_chart(fig_m, use_container_width=True)
-
-# --- GRÁFICO DE TENDENCIA (Solución a la línea recta) ---
-st.subheader("📈 Tendencia Diaria de Ventas")
-
-df_t = df_selection.copy()
-df_t['fecha_corta'] = df_t['fec_registro'].dt.floor('D')  # Más robusto que .dt.date
-df_trend = df_t.groupby('fecha_corta', as_index=False).size()
-df_trend.columns = ['Fecha', 'Ventas']
-df_trend = df_trend.sort_values('Fecha').reset_index(drop=True)
-
-if not df_trend.empty and len(df_trend) > 1:
-    fig_t = px.area(df_trend, x='Fecha', y='Ventas',
-                    markers=True,
-                    line_shape='linear',  # Sin suavizado artificial
-                    color_discrete_sequence=['#00CC96'])
-    fig_t.update_layout(
-        xaxis=dict(type='date', tickformat='%d/%m', dtick=86400000),  # Un tick por día
-        hovermode="x unified",
-        xaxis_title=None
+def _buscar_archivo() -> Path | None:
+    candidatas: list[Path] = []
+    ruta_entorno = os.getenv("FACTURADO_XLSX")
+    if ruta_entorno:
+        candidatas.append(Path(ruta_entorno).expanduser())
+    candidatas.extend(
+        [
+            RUTA_POR_DEFECTO,
+            Path(__file__).resolve().parent / NOMBRE_ARCHIVO,
+        ]
     )
-    fig_t.update_traces(hovertemplate="Fecha: %{x|%d/%m/%Y}<br>Ventas: %{y}<extra></extra>")
-    st.plotly_chart(fig_t, use_container_width=True)
+
+    vistas: set[Path] = set()
+    for candidata in candidatas:
+        try:
+            resuelta = candidata.resolve()
+        except OSError:
+            resuelta = candidata
+        if resuelta in vistas:
+            continue
+        vistas.add(resuelta)
+        if candidata.is_file():
+            return candidata
+    return None
+
+
+def _seleccionar_kpi(clave: str) -> None:
+    actual = st.session_state.get("kpi_filtro")
+    st.session_state.kpi_filtro = None if actual == clave else clave
+
+
+def _quitar_filtro() -> None:
+    st.session_state.kpi_filtro = None
+
+
+def _identificador_como_texto(serie: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie.map(
+            lambda valor: pd.NA
+            if pd.isna(valor)
+            else (f"{valor:.0f}" if float(valor).is_integer() else str(valor))
+        ).astype("string")
+    return serie.astype("string")
+
+
+def _fecha_visible(serie: pd.Series) -> pd.Series:
+    """Convierte fechas numéricas YYYYMMDD a fechas solo para mostrarlas."""
+    if pd.api.types.is_datetime64_any_dtype(serie):
+        return serie
+
+    sin_nulos = serie.dropna()
+    if not sin_nulos.empty and pd.api.types.is_numeric_dtype(serie):
+        son_yyyymmdd = (
+            (sin_nulos % 1 == 0)
+            & sin_nulos.between(19000101, 21001231)
+        ).all()
+        if son_yyyymmdd:
+            return pd.to_datetime(
+                serie.astype("Int64").astype("string"),
+                format="%Y%m%d",
+                errors="coerce",
+            )
+
+    texto = serie.astype("string").str.strip()
+    sin_nulos_texto = texto.dropna()
+    if (
+        not sin_nulos_texto.empty
+        and sin_nulos_texto.str.fullmatch(r"\d{8}").all()
+    ):
+        return pd.to_datetime(texto, format="%Y%m%d", errors="coerce")
+
+    return serie
+
+
+def _preparar_tabla(
+    df: pd.DataFrame,
+    columnas_fecha: tuple[str, ...],
+) -> pd.DataFrame:
+    tabla = df.copy()
+    for columna in ("IMEI", "MIN"):
+        if columna in tabla.columns:
+            tabla[columna] = _identificador_como_texto(tabla[columna])
+    for columna in columnas_fecha:
+        if columna in tabla.columns:
+            tabla[columna] = _fecha_visible(tabla[columna])
+    return tabla
+
+
+def _tarjeta_kpi_html(
+    kpi: DefinicionKpi,
+    cuenta: int,
+    activo: bool,
+) -> str:
+    variante = kpi.clave.replace("_", "-")
+    clases = f"kpi-card kpi-card--{variante}"
+    if activo:
+        clases += " kpi-card--active"
+
+    marca_activo = (
+        '<span class="kpi-card__active">check_circle</span>' if activo else ""
+    )
+    return f"""
+    <div class="{clases}" aria-hidden="true">
+        <div class="kpi-card__icon-wrap">
+            <span class="kpi-card__icon">{ICONOS_KPI[kpi.clave]}</span>
+        </div>
+        <div class="kpi-card__label">{html.escape(kpi.titulo)}</div>
+        <div class="kpi-card__value">{cuenta:,}</div>
+        {marca_activo}
+    </div>
+    """
+
+
+with st.sidebar:
+    st.markdown("### Datos")
+    archivo_subido = st.file_uploader(
+        "Subir otro archivo Excel",
+        type=["xlsx"],
+        help="Debe contener la hoja archivo_Prepago_Anclu.",
+    )
+    st.caption(
+        "Si no subes un archivo, se usa facturado_kit.xlsx de la ruta configurada."
+    )
+
+ruta_activa: Path | None = None
+fecha_modificacion: datetime | None = None
+
+if archivo_subido is not None:
+    nombre_origen = archivo_subido.name
+    try:
+        df_crudo = _cargar_subido(archivo_subido.getvalue())
+        datos = preparar_datos(df_crudo)
+    except ErrorFormatoDatos as exc:
+        st.error(
+            str(exc),
+            icon=":material/error:",
+            title="No se pudo leer el archivo",
+        )
+        st.stop()
 else:
-    st.info("No hay datos suficientes para graficar la tendencia.")
-# --- TABLAS DE RENDIMIENTO ---
-st.markdown("---")
-col_vend, col_pdv = st.columns([0.6, 0.4])
+    ruta_activa = _buscar_archivo()
+    if ruta_activa is None:
+        st.warning(
+            "No se encontró facturado_kit.xlsx en la ruta configurada. "
+            "Sube el archivo desde el panel lateral para ver los indicadores.",
+            icon=":material/folder_off:",
+            title="Falta el archivo de datos",
+        )
+        st.stop()
 
-with col_vend:
-    st.write("**Desempeño por Vendedor**")
-    tabla_v = pd.crosstab(df_selection['vendedor'], df_selection['TipoProducto'])
-    st.dataframe(tabla_v.style.background_gradient(cmap='Blues', axis=None),row_height=25, use_container_width=True)
+    nombre_origen = ruta_activa.name
+    try:
+        fecha_modificacion = datetime.fromtimestamp(ruta_activa.stat().st_mtime)
+        df_crudo = _cargar_archivo(
+            str(ruta_activa),
+            ruta_activa.stat().st_mtime_ns,
+        )
+        datos = preparar_datos(df_crudo)
+    except (ErrorFormatoDatos, OSError) as exc:
+        st.error(
+            str(exc),
+            icon=":material/error:",
+            title="No se pudo leer el archivo",
+        )
+        st.stop()
 
-with col_pdv:
-    st.write("**Desempeño por Punto de Venta**")
-    tabla_p = pd.crosstab(df_selection['centro_costo'], df_selection['TipoProducto'])
-    st.dataframe(tabla_p.style.background_gradient(cmap='Greens', axis=None),row_height=25, use_container_width=True)
-# --- TABLA RESUMEN ---
-st.markdown("---")
-st.subheader(f"🔡Archivo Detallado")
-st.dataframe(df_selection,row_height=25)
+with st.sidebar:
+    st.divider()
+    st.markdown("**Fuente activa**")
+    st.code(nombre_origen, language=None)
+    if ruta_activa is not None:
+        st.caption(str(ruta_activa))
+    st.caption(f"Hoja: {HOJA_DATOS}")
+    st.caption(f"Registros: {len(datos.df):,}")
+    if fecha_modificacion is not None:
+        st.caption(
+            f"Modificado: {fecha_modificacion:%d/%m/%Y %H:%M}"
+        )
 
+total_registros = len(datos.df)
+cuentas = contar_kpis(datos)
 
+st.title("Control de activación prepago Anclu", anchor=False)
+st.caption(
+    f"Hoja **{HOJA_DATOS}** · **{total_registros:,}** registros · "
+    f"Fuente: **{nombre_origen}**"
+)
 
+st.subheader("Indicadores", anchor=False)
+st.caption(
+    "Haz clic en una tarjeta para filtrar la tabla; "
+    "vuelve a hacer clic para quitar el filtro."
+)
+st.html(KPI_CARD_CSS)
 
+columnas_kpi = st.columns(len(KPIS), gap="medium")
+for columna, kpi in zip(columnas_kpi, KPIS):
+    activo = st.session_state.kpi_filtro == kpi.clave
+    estado = (
+        "Filtro activo; haz clic para ver todos los registros."
+        if activo
+        else "Haz clic para filtrar la tabla."
+    )
+    with columna:
+        with st.container(key=f"kpi_card_{kpi.clave}"):
+            st.html(_tarjeta_kpi_html(kpi, cuentas[kpi.clave], activo))
+            st.button(
+                f"{kpi.titulo}: {cuentas[kpi.clave]:,} registros. {estado}",
+                key=f"kpi_btn_{kpi.clave}",
+                help=f"{kpi.explicacion} {estado}",
+                type="primary" if activo else "secondary",
+                width="stretch",
+                on_click=_seleccionar_kpi,
+                args=(kpi.clave,),
+            )
 
+filtro_activo = st.session_state.kpi_filtro
+datos_vista = filtrar_por_kpi(datos, filtro_activo)
+
+columna_titulo, columna_accion = st.columns(
+    [4, 1],
+    vertical_alignment="bottom",
+)
+with columna_titulo:
+    st.subheader("Registros", anchor=False)
+with columna_accion:
+    st.button(
+        "Ver todos",
+        key="quitar_filtro",
+        icon=":material/filter_alt_off:",
+        type="tertiary",
+        width="stretch",
+        disabled=filtro_activo is None,
+        on_click=_quitar_filtro,
+    )
+
+if filtro_activo is not None:
+    definicion_activa = next(kpi for kpi in KPIS if kpi.clave == filtro_activo)
+    st.caption(
+        f"Mostrando **{len(datos_vista):,}** de **{total_registros:,}** "
+        f"registros · Filtro: **{definicion_activa.titulo}**"
+    )
+else:
+    st.caption(f"Mostrando **{total_registros:,}** registros.")
+
+tabla = _preparar_tabla(
+    datos_vista,
+    (datos.columna_llamada, datos.columna_facturado),
+)
+configuracion: dict[str, object] = {}
+for columna in ("IMEI", "MIN"):
+    if columna in tabla.columns:
+        configuracion[columna] = st.column_config.TextColumn(columna)
+
+for columna, ayuda in (
+    (datos.columna_llamada, "Fecha de la primera llamada de activación."),
+    (datos.columna_facturado, "Fecha de facturación del equipo."),
+):
+    if pd.api.types.is_datetime64_any_dtype(tabla[columna]):
+        configuracion[columna] = st.column_config.DateColumn(
+            columna,
+            help=ayuda,
+            format="DD/MM/YYYY",
+        )
+
+alt_tabla = (
+    f"Registros filtrados por el indicador {definicion_activa.titulo}"
+    if filtro_activo is not None
+    else f"Registros de la hoja {HOJA_DATOS}"
+)
+
+st.dataframe(
+    tabla,
+    key="tabla_registros",
+    hide_index=True,
+    height=580,
+    column_config=configuracion,
+    placeholder="—",
+    alt=alt_tabla,
+)
+
+with st.expander("Cómo se calculan los indicadores", icon=":material/info:"):
+    for kpi in KPIS:
+        st.markdown(f"- **{kpi.titulo}**: {kpi.explicacion}")
+    st.caption(
+        "Los indicadores son conteos independientes: los registros de "
+        "“Facturados sin primer llamada” también están incluidos en "
+        "“Sin primer llamada”, porque ambos se definen por la ausencia de "
+        "PRIM_LLAMADA_ACTIVACION."
+    )
